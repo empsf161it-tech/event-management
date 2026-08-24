@@ -1104,7 +1104,7 @@
     // Helper to format frame numbers (001 to 240)
     const getFrameUrl = (index) => {
       const frameNum = String(index).padStart(3, '0');
-      return `images/ezgif-frame-${frameNum}.png`;
+      return `images/ezgif-frame-${frameNum}.webp`;
     };
 
     // Dynamically resize canvas buffer to match browser window viewport
@@ -1113,51 +1113,26 @@
       canvas.height = window.innerHeight;
     };
 
-    // Preload all frames in memory
-    const preload = () => {
-      for (let i = 1; i <= frameCount; i++) {
-        const img = new Image();
-        img.src = getFrameUrl(i);
-        img.onload = () => {
-          loadedCount++;
-          const progressPercent = Math.round((loadedCount / frameCount) * 100);
-          loaderText.textContent = `Loading ${progressPercent}%`;
-
-          // Initialize canvas size to fill full viewport when any image loads
-          if (!isCanvasInitialized) {
-            resizeCanvas();
-            isCanvasInitialized = true;
-          }
-
-          // Force draw the first frame (index 0) as soon as it's available
-          if (i === 1) {
-            renderFrame(0);
-          }
-
-          if (loadedCount === frameCount) {
-            document.body.classList.add('loaded');
-            // Make sure first frame is drawn in case it loaded last
-            renderFrame(0);
-            // Begin the smooth tick rendering loop
-            requestAnimationFrame(tick);
-          }
-        };
-        img.onerror = () => {
-          console.error(`Error loading asset: ${img.src}`);
-          loadedCount++;
-          if (loadedCount === frameCount) {
-            document.body.classList.add('loaded');
-            requestAnimationFrame(tick);
-          }
-        };
-        images.push(img);
-      }
-    };
-
-    // Draw the image to the canvas with cover scaling (100% full screen edge-to-edge)
+    // Draw the image to the canvas with fallback to nearest loaded frame
     const renderFrame = (index) => {
-      const img = images[index];
-      if (img && img.complete) {
+      let img = images[index];
+      // If requested frame isn't ready yet, fallback to nearest available loaded frame
+      if (!img || !img.complete || img.naturalWidth === 0) {
+        let bestDist = Infinity;
+        let bestImg = null;
+        for (let i = 0; i < frameCount; i++) {
+          if (images[i] && images[i].complete && images[i].naturalWidth > 0) {
+            const dist = Math.abs(i - index);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestImg = images[i];
+            }
+          }
+        }
+        img = bestImg;
+      }
+
+      if (img && img.complete && img.naturalWidth > 0) {
         const w = canvas.width;
         const h = canvas.height;
         const imgRatio = img.naturalWidth / img.naturalHeight;
@@ -1180,6 +1155,75 @@
         context.clearRect(0, 0, w, h);
         context.drawImage(img, offsetX, offsetY, drawW, drawH);
       }
+    };
+
+    // Fast progressive preloading strategy
+    const preload = () => {
+      for (let i = 0; i < frameCount; i++) {
+        images[i] = null;
+      }
+
+      let initialUnlocked = false;
+      const initialThreshold = 5; // Reveal website as soon as 5 initial frames (~150KB) load (< 1s)
+
+      const loadSingleImage = (index) => {
+        return new Promise((resolve) => {
+          const img = new Image();
+          img.src = getFrameUrl(index + 1);
+          img.onload = () => {
+            images[index] = img;
+            loadedCount++;
+
+            const progressPercent = Math.round((loadedCount / frameCount) * 100);
+            loaderText.textContent = `Loading ${progressPercent}%`;
+
+            if (!isCanvasInitialized) {
+              resizeCanvas();
+              isCanvasInitialized = true;
+            }
+
+            if (index === 0) {
+              renderFrame(0);
+            }
+
+            if (!initialUnlocked && loadedCount >= initialThreshold) {
+              initialUnlocked = true;
+              document.body.classList.add('loaded');
+              requestAnimationFrame(tick);
+            }
+
+            if (loadedCount === frameCount) {
+              document.body.classList.add('loaded');
+            }
+            resolve();
+          };
+          img.onerror = () => {
+            loadedCount++;
+            if (!initialUnlocked && loadedCount >= initialThreshold) {
+              initialUnlocked = true;
+              document.body.classList.add('loaded');
+              requestAnimationFrame(tick);
+            }
+            resolve();
+          };
+        });
+      };
+
+      // Phase 1: Load frame 1 immediately
+      loadSingleImage(0).then(() => {
+        renderFrame(0);
+        // Phase 2: Load initial batch (frames 2-15) fast
+        const initialBatch = [];
+        for (let i = 1; i < 15; i++) {
+          initialBatch.push(loadSingleImage(i));
+        }
+        return Promise.all(initialBatch);
+      }).then(() => {
+        // Phase 3: Load remaining frames asynchronously in background
+        for (let i = 15; i < frameCount; i++) {
+          loadSingleImage(i);
+        }
+      });
     };
 
     // Physics-based interpolation (lerp) loop for butter-smooth scrolls
